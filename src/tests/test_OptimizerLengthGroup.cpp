@@ -1,11 +1,13 @@
 #include "../core/Schema.h"
 #include "../core/Elements.h"
 #include "../funcs/OptimizerWindow.h"
+#include "../io/SchemaReaderJson.h"
 #include "../math/OptimizerFunction.h"
 #include "../tests/TestUtils.h"
 
 #include "testing/OriTestBase.h"
 
+#include <QFile>
 #include <QJsonObject>
 #include <QtMath>
 
@@ -568,6 +570,321 @@ TEST_GROUP("OptimizerLengthGroupValidation",
 } // namespace Validation
 
 //------------------------------------------------------------------------------
+//                        Optical path (OPL) group
+//------------------------------------------------------------------------------
+
+namespace OpticalPath {
+
+/// M1/M2 R = 2000 mm, crystal ElemPlate L = 20 mm n = 2.165 in
+/// [19, 21] mm, d1/d2 in [500, 2000] mm, SW. The optical group
+/// {crystal, d1, d2} pins the total optical path
+/// 2.165*L_crystal + d1 + d2. The crystal's range is a narrow window
+/// around its nominal 20 mm (a degenerate [20, 20] mm range would make
+/// the solver's normalization divide by zero); it is a free variable,
+/// the dependent is d2 (the last member).
+Schema* makeOplCavity()
+{
+    Schema* schema = new Schema;
+    schema->setTripType(TripType::SW);
+    auto* m1 = new ElemCurveMirror;
+    m1->setLabel("M1");
+    Z::Param::setSi(m1->param("R"), 2000e-3);
+    Z::Param::setSi(m1->param("Alpha"), 0.0);
+    auto* crystal = new ElemPlate;
+    crystal->setLabel("crystal");
+    Z::Param::setSi(crystal->param("L"), 20e-3);
+    Z::Param::setSi(crystal->param("n"), 2.165);
+    auto* d1 = new ElemEmptyRange;
+    d1->setLabel("d1");
+    Z::Param::setSi(d1->paramLength(), 500e-3);
+    auto* d2 = new ElemEmptyRange;
+    d2->setLabel("d2");
+    Z::Param::setSi(d2->paramLength(), 500e-3);
+    auto* m2 = new ElemCurveMirror;
+    m2->setLabel("M2");
+    Z::Param::setSi(m2->param("R"), 2000e-3);
+    Z::Param::setSi(m2->param("Alpha"), 0.0);
+    schema->insertElements({m1, crystal, d1, d2, m2}, -1, Arg::RaiseEvents(false));
+    return schema;
+}
+
+void addOplVariables(OptimizerFunction& func, Schema* schema)
+{
+    func.variables() << makeVariable(schema->element("crystal"), "L", 0.019, 0.021);
+    func.variables() << makeVariable(schema->element("d1"), "L", 0.5, 2.0);
+    func.variables() << makeVariable(schema->element("d2"), "L", 0.5, 2.0);
+}
+
+OptimizerFunction::LengthGroup makeOplGroup(double totalSi)
+{
+    OptimizerFunction::LengthGroup g;
+    g.members = {0, 1, 2};
+    g.memberN = {2.165, 1.0, 1.0};
+    g.totalSi = totalSi;
+    g.enabled = true;
+    g.kind = OptimizerFunction::GroupKind::Optical;
+    return g;
+}
+
+TEST_METHOD(opl_infeasible_total_is_rejected)
+{
+    Schema* schema = makeOplCavity();
+    OptimizerFunction func(schema);
+    addOplVariables(func, schema);
+    addStabilityTarget(func);
+    // Total 1000 mm is below the weighted minimum sum
+    // 2.165*19 + 500 + 500 = 1041.1 mm.
+    func.lengthGroups() << makeOplGroup(1.0);
+    QString err = func.validate();
+    TEST_LOG(err)
+    ASSERT_IS_FALSE(err.isEmpty())
+    ASSERT_IS_TRUE(err.contains(QStringLiteral("下限")))
+    delete schema;
+}
+
+TEST_METHOD(opl_run_keeps_optical_path_fixed)
+{
+    Schema* schema = makeOplCavity();
+    OptimizerFunction func(schema);
+    addOplVariables(func, schema);
+    addStabilityTarget(func);
+    // Total 1100 mm: 1041.1 < 1100 < 4045.5 mm, feasible.
+    func.lengthGroups() << makeOplGroup(1.1);
+    TEST_LOG(QStringLiteral("validate: '%1'").arg(func.validate()))
+    ASSERT_IS_TRUE(func.validate().isEmpty())
+
+    func.run(500, nullptr, nullptr);
+    ASSERT_IS_TRUE(func.ok())
+    ASSERT_IS_TRUE(func.hasResult())
+    const auto& res = func.lastResult();
+    TEST_LOG_DOUBLE(res.bestMerit)
+    // Stable (the merit is ~0.64 here: with R = 2000 mm fixed and the
+    // optical path pinned, the stability merit is essentially constant,
+    // so the run cannot drive it to zero -- only stability and the
+    // locked OPL are asserted).
+    ASSERT_IS_TRUE(res.bestMerit < 1e4)
+    double opl = 2.165 * res.bestValuesSi.at(0)
+        + res.bestValuesSi.at(1) + res.bestValuesSi.at(2);
+    TEST_LOG_DOUBLE(opl)
+    ASSERT_NEAR_DBL(opl, 1.1, 1e-12)
+
+    delete schema;
+}
+
+TEST_METHOD(opl_out_of_range_penalty_is_monotonic)
+{
+    // Same numbers as the geometric out-of-range test, but the group is
+    // optical with n = 1 for both members: d1 = 30 mm pushes the
+    // dependent to 50 mm (5 mm over its 45 mm max), d1 = 25 mm pushes
+    // it to 55 mm (10 mm over). The penalty is 1e4 + 1e5*over^2 with
+    // over normalized by the dependent span (45 - 1 = 44 mm).
+    Schema* schema = makeSplitCavity();
+    OptimizerFunction func(schema);
+    addSplitVariables(func, schema, 0.045);
+    addStabilityTarget(func);
+    auto g = makeGroup({0, 1}, 0.08);
+    g.kind = OptimizerFunction::GroupKind::Optical;
+    func.lengthGroups() << g;
+
+    double merit30 = func.evaluate({0.03, 0.0, 0.05, 0.05});
+    double over30 = 0.005 / 0.044;
+    double expected30 = 1e4 + 1e5 * over30 * over30;
+    TEST_LOG_DOUBLE(merit30)
+    ASSERT_NEAR_DBL(merit30, expected30, 1e-6)
+
+    double merit25 = func.evaluate({0.025, 0.0, 0.05, 0.05});
+    double over25 = 0.01 / 0.044;
+    double expected25 = 1e4 + 1e5 * over25 * over25;
+    TEST_LOG_DOUBLE(merit25)
+    ASSERT_NEAR_DBL(merit25, expected25, 1e-6)
+    ASSERT_IS_TRUE(merit25 > merit30)
+
+    // d1 = 35 mm puts the dependent at exactly 45 mm, in range:
+    // a normal merit, far below the penalty floor.
+    double merit35 = func.evaluate({0.035, 0.0, 0.05, 0.05});
+    TEST_LOG_DOUBLE(merit35)
+    ASSERT_IS_TRUE(merit35 < 1e4)
+
+    delete schema;
+}
+
+TEST_METHOD(opl_run_keeps_total_fixed)
+{
+    Schema* schema = makeSplitCavity();
+    OptimizerFunction func(schema);
+    addSplitVariables(func, schema);
+    addStabilityTarget(func);
+    auto g = makeGroup({0, 1}, 0.08);
+    g.kind = OptimizerFunction::GroupKind::Optical;
+    func.lengthGroups() << g;
+    ASSERT_IS_TRUE(func.validate().isEmpty())
+
+    func.run(500, nullptr, nullptr);
+    ASSERT_IS_TRUE(func.ok())
+    ASSERT_IS_TRUE(func.hasResult())
+    const auto& res = func.lastResult();
+    TEST_LOG_DOUBLE(res.bestMerit)
+    ASSERT_IS_TRUE(res.bestMerit < 1e-9)
+    ASSERT_NEAR_DBL(res.bestValuesSi.at(0) + res.bestValuesSi.at(1), 0.08, 1e-12)
+
+    delete schema;
+}
+
+TEST_GROUP("OptimizerLengthGroupOpticalPath",
+           ADD_TEST(opl_infeasible_total_is_rejected),
+           ADD_TEST(opl_run_keeps_optical_path_fixed),
+           ADD_TEST(opl_out_of_range_penalty_is_monotonic),
+           ADD_TEST(opl_run_keeps_total_fixed),
+           )
+} // namespace OpticalPath
+
+//------------------------------------------------------------------------------
+//                        (g) apply/revert with a dependent variable
+//------------------------------------------------------------------------------
+
+namespace ApplyRevertDependent {
+
+TEST_METHOD(apply_and_revert_restore_dependent)
+{
+    Schema* schema = makeSplitCavity();
+    OptimizerFunction func(schema);
+    addSplitVariables(func, schema);
+    addStabilityTarget(func);
+    func.lengthGroups() << makeGroup({0, 1}, 0.08);
+    ASSERT_IS_TRUE(func.validate().isEmpty())
+
+    func.run(500, nullptr, nullptr);
+    ASSERT_IS_TRUE(func.ok())
+    ASSERT_IS_TRUE(func.hasResult())
+    const auto& best = func.lastResult().bestValuesSi;
+
+    // apply() writes the best values INCLUDING the dependent d2.
+    func.apply();
+    ASSERT_NEAR_DBL(schema->element("d1")->param("L")->value().toSi(), best.at(0), 1e-12)
+    ASSERT_NEAR_DBL(schema->element("d2")->param("L")->value().toSi(), best.at(1), 1e-12)
+    ASSERT_NEAR_DBL(schema->element("M1")->param("R")->value().toSi(), best.at(2), 1e-12)
+    ASSERT_NEAR_DBL(schema->element("M2")->param("R")->value().toSi(), best.at(3), 1e-12)
+
+    // revert() restores the originals INCLUDING the dependent d2.
+    func.revert();
+    ASSERT_NEAR_DBL(schema->element("d1")->param("L")->value().toSi(), 0.04, 1e-12)
+    ASSERT_NEAR_DBL(schema->element("d2")->param("L")->value().toSi(), 0.04, 1e-12)
+    ASSERT_NEAR_DBL(schema->element("M1")->param("R")->value().toSi(), 0.05, 1e-12)
+    ASSERT_NEAR_DBL(schema->element("M2")->param("R")->value().toSi(), 0.05, 1e-12)
+
+    delete schema;
+}
+
+TEST_GROUP("OptimizerLengthGroupApplyRevertDependent",
+           ADD_TEST(apply_and_revert_restore_dependent),
+           )
+} // namespace ApplyRevertDependent
+
+//------------------------------------------------------------------------------
+//                        (h) real cavity end-to-end
+//------------------------------------------------------------------------------
+
+namespace RealCavity {
+
+TEST_METHOD(real_cavity_opl_locked_and_snap)
+{
+    QString fileName = QStringLiteral("/home/hatch/workspace/user/files/upload.rez");
+    if (!QFile::exists(fileName))
+    {
+        TEST_LOG(QStringLiteral("real cavity file not found, skipping: %1").arg(fileName))
+        return;
+    }
+    Schema* schema = new Schema;
+    SchemaReaderJson reader(schema);
+    reader.skipFuncWindows = true;
+    reader.readFromFile(fileName);
+    if (reader.report().hasErrors())
+    {
+        TEST_LOG(QStringLiteral("failed to load real cavity file, skipping"))
+        delete schema;
+        return;
+    }
+    // The file's elements: M1 flat, d1, M2 (R 500, tilt 2.5 deg), d2,
+    // M3 (R -450, tilt 4 deg), d3, TL1 thermo lens, d4, M4 (R 100000).
+    auto* d1 = schema->element("d1");
+    auto* d2 = schema->element("d2");
+    auto* d3 = schema->element("d3");
+    auto* d4 = schema->element("d4");
+    auto* m2 = schema->element("M2");
+    auto* m3 = schema->element("M3");
+    ASSERT_IS_NOT_NULL(d1)
+    ASSERT_IS_NOT_NULL(d2)
+    ASSERT_IS_NOT_NULL(d3)
+    ASSERT_IS_NOT_NULL(d4)
+    ASSERT_IS_NOT_NULL(m2)
+    ASSERT_IS_NOT_NULL(m3)
+
+    OptimizerFunction func(schema);
+    func.variables() << makeVariable(d1, "L", 0.1, 0.8);
+    func.variables() << makeVariable(d2, "L", 0.1, 0.8);
+    func.variables() << makeVariable(d3, "L", 0.01, 0.2);
+    func.variables() << makeVariable(d4, "L", 0.1, 0.8);
+    auto varM2 = makeVariable(m2, "R", 0.1, 1.0);
+    varM2.mapping = OptimizerFunction::Mapping::Curvature;
+    func.variables() << varM2;
+    auto varM3 = makeVariable(m3, "R", -1.0, -0.1);
+    varM3.mapping = OptimizerFunction::Mapping::Curvature;
+    func.variables() << varM3;
+
+    OptimizerFunction::Target target;
+    target.kind = OptimizerFunction::TargetKind::StabilityCenter;
+    target.weight = 1.0;
+    func.targets() << target;
+
+    // Optical group over the four arms, total = their current sum
+    // (n = 1 for the empty ranges; the thermo lens TL1 is not a member
+    // and does not count toward the group's optical path).
+    double total = d1->param("L")->value().toSi()
+        + d2->param("L")->value().toSi()
+        + d3->param("L")->value().toSi()
+        + d4->param("L")->value().toSi();
+    TEST_LOG_DOUBLE(total)
+    OptimizerFunction::LengthGroup g;
+    g.members = {0, 1, 2, 3};
+    g.totalSi = total;
+    g.enabled = true;
+    g.kind = OptimizerFunction::GroupKind::Optical;
+    func.lengthGroups() << g;
+
+    TEST_LOG(QStringLiteral("validate: '%1'").arg(func.validate()))
+    ASSERT_IS_TRUE(func.validate().isEmpty())
+
+    func.run(500, nullptr, nullptr);
+    ASSERT_IS_TRUE(func.ok())
+    ASSERT_IS_TRUE(func.hasResult())
+    const auto& res = func.lastResult();
+    TEST_LOG_DOUBLE(res.bestMerit)
+    ASSERT_IS_TRUE(res.bestMerit < 1e4)  // stable
+    double opl = res.bestValuesSi.at(0) + res.bestValuesSi.at(1)
+        + res.bestValuesSi.at(2) + res.bestValuesSi.at(3);
+    TEST_LOG_DOUBLE(opl)
+    ASSERT_NEAR_DBL(opl, total, 1e-12)
+
+    // Snap the two radii to the default standard-mirror library, then
+    // retune the arms: continuous <= tuned <= raw.
+    auto report = func.snapAndRetune(500, nullptr, nullptr);
+    TEST_LOG_DOUBLE(report.meritContinuous)
+    TEST_LOG_DOUBLE(report.meritSnappedRaw)
+    TEST_LOG_DOUBLE(report.meritSnappedTuned)
+    ASSERT_IS_TRUE(report.performed)
+    ASSERT_IS_FALSE(report.fellBack)
+    ASSERT_IS_TRUE(report.meritContinuous <= report.meritSnappedTuned + 1e-9)
+    ASSERT_IS_TRUE(report.meritSnappedTuned <= report.meritSnappedRaw + 1e-9)
+
+    delete schema;
+}
+
+TEST_GROUP("OptimizerLengthGroupRealCavity",
+           ADD_TEST(real_cavity_opl_locked_and_snap),
+           )
+} // namespace RealCavity
+
+//------------------------------------------------------------------------------
 
 TEST_GROUP("OptimizerLengthGroup",
            ADD_GROUP(TotalFixed),
@@ -576,6 +893,9 @@ TEST_GROUP("OptimizerLengthGroup",
            ADD_GROUP(Storable),
            ADD_GROUP(NoGroup),
            ADD_GROUP(Validation),
+           ADD_GROUP(OpticalPath),
+           ADD_GROUP(ApplyRevertDependent),
+           ADD_GROUP(RealCavity),
            )
 
 } // namespace OptimizerLengthGroupTests

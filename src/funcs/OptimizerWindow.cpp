@@ -13,6 +13,7 @@
 #include "widgets/OriStatusBar.h"
 
 #include <QAction>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QFormLayout>
@@ -23,13 +24,18 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMap>
 #include <QMenu>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QToolBar>
+
+#include <algorithm>
+#include <numeric>
 
 #include <algorithm>
 
@@ -129,9 +135,12 @@ void OptimizerWindow::createContent()
     _btnLengthGroup = new QPushButton(tr("总长固定…"));
     _btnLengthGroup->setToolTip(tr("把几个臂长变量编成一组，总长固定不变、只调整臂长之间的分配"));
     connect(_btnLengthGroup, &QPushButton::clicked, this, &OptimizerWindow::editLengthGroup);
+    _btnSnap = new QPushButton(tr("吸附…"));
+    _btnSnap->setToolTip(tr("把优化出的曲率吸附到标准镜库，再微调臂长补偿（需先运行优化）"));
+    connect(_btnSnap, &QPushButton::clicked, this, &OptimizerWindow::snapAndRetune);
     _lengthGroupLabel = new QLabel();
     auto varButtons = new QWidget();
-    Ori::Layouts::LayoutH({_btnAddVar, _btnRemoveVar, _btnLengthGroup, _lengthGroupLabel, Ori::Layouts::Stretch()}).useFor(varButtons);
+    Ori::Layouts::LayoutH({_btnAddVar, _btnRemoveVar, _btnLengthGroup, _btnSnap, _lengthGroupLabel, Ori::Layouts::Stretch()}).useFor(varButtons);
     refreshLengthGroupLabel();
 
     _targetTable = new QTableWidget();
@@ -232,6 +241,7 @@ void OptimizerWindow::setControlsEnabled(bool enabled)
     _btnAddVar->setEnabled(enabled);
     _btnRemoveVar->setEnabled(enabled);
     _btnLengthGroup->setEnabled(enabled);
+    _btnSnap->setEnabled(enabled && _function->hasResult());
     _btnAddTarget->setEnabled(enabled);
     _btnRemoveTarget->setEnabled(enabled);
     _btnStart->setEnabled(enabled);
@@ -308,7 +318,8 @@ void OptimizerWindow::rebuildVariableTable()
         itEnabled->setCheckState(v.enabled ? Qt::Checked : Qt::Unchecked);
         _varTable->setItem(row, VAR_COL_ENABLED, itEnabled);
 
-        auto* itParam = new QTableWidgetItem(v.displayName());
+        auto* itParam = new QTableWidgetItem(v.displayName()
+            + (v.mapping == OptimizerFunction::Mapping::Curvature ? QStringLiteral(" (κ)") : QString()));
         itParam->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         _varTable->setItem(row, VAR_COL_PARAM, itParam);
 
@@ -410,7 +421,11 @@ void OptimizerWindow::onVariableModeChanged(QWidget* combo)
     auto* cb = qobject_cast<QComboBox*>(combo);
     if (!cb)
         return;
-    _function->variables()[row].mode = OptimizerFunction::VarMode(cb->currentData().toInt());
+    auto newMode = OptimizerFunction::VarMode(cb->currentData().toInt());
+    auto& var = _function->variables()[row];
+    var.mode = newMode;
+    if (newMode == OptimizerFunction::VarMode::Discrete)
+        var.mapping = OptimizerFunction::Mapping::Linear;  // κ mapping is continuous-only
     rebuildVariableTable();
 }
 
@@ -661,6 +676,7 @@ void OptimizerWindow::addVariable()
     var.param = r.param;
     var.isGlobalParam = (r.element == schema()->globalParamsAsElem());
     var.mode = r.mode;
+    var.mapping = r.mapping;
     var.minSi = r.minSi;
     var.maxSi = r.maxSi;
     var.candidatesSi = r.candidatesSi;
@@ -703,6 +719,20 @@ void OptimizerWindow::refreshLengthGroupLabel()
     int dep = _function->dependentVarIndex(g);
     QString depName = (dep >= 0 && dep < _function->variables().size())
         ? _function->variables().at(dep).displayName() : QStringLiteral("—");
+    if (g.kind == OptimizerFunction::GroupKind::Optical)
+    {
+        double repRate = OptimizerFunction::repetitionRateHz(g.totalSi, schema()->tripType());
+        QString rateText = repRate > 0
+            ? tr("（等效重频约 %1 MHz）").arg(Z::format(repRate / 1e6))
+            : QString();
+        _lengthGroupLabel->setText(tr("总光程固定：%1 = %2 %3 %4（从属：%5）")
+            .arg(names.join("+"))
+            .arg(Z::format(_lengthUnit->fromSi(g.totalSi)))
+            .arg(_lengthUnit->name())
+            .arg(rateText)
+            .arg(depName));
+        return;
+    }
     _lengthGroupLabel->setText(tr("总长固定：%1 = %2 %3（从属：%4）")
         .arg(names.join("+"))
         .arg(Z::format(_lengthUnit->fromSi(g.totalSi)))
@@ -822,6 +852,19 @@ void OptimizerWindow::revertResult()
     showResultSummary();
 }
 
+void OptimizerWindow::snapAndRetune()
+{
+    if (!_function->hasResult())
+        return;
+    OptimizerSnapDlg dlg(_function, _maxIter->value(), _lengthUnit);
+    dlg.run();
+    refreshCurrentValues();
+    refreshTargetResults();
+    refreshResultValues();
+    refreshButtons();
+    showResultSummary();
+}
+
 void OptimizerWindow::showResultSummary()
 {
     QString summary;
@@ -838,6 +881,15 @@ void OptimizerWindow::showResultSummary()
         summary = tr("Merit：%1 | 迭代 %2 | 评估 %3 | %4")
             .arg(Z::format(r.bestMerit)).arg(r.iterations).arg(r.evaluations).arg(state);
         _meritLabel->setText(tr("Merit：%1").arg(Z::format(r.bestMerit)));
+        if (r.snap.performed)
+        {
+            summary += r.snap.fellBack
+                ? tr(" | 吸附已回退（吸附后不稳定）")
+                : tr(" | 已吸附标准镜：连续 %1 → 吸附 %2 → 微调 %3")
+                    .arg(Z::format(r.snap.meritContinuous))
+                    .arg(Z::format(r.snap.meritSnappedRaw))
+                    .arg(Z::format(r.snap.meritSnappedTuned));
+        }
     }
     else
     {
@@ -863,6 +915,8 @@ bool OptimizerWindow::storableWrite(QJsonObject& root, Z::Report*)
         varJson["param"] = v.param->alias();
         varJson["enabled"] = v.enabled;
         varJson["mode"] = v.mode == OptimizerFunction::VarMode::Continuous ? "cont" : "disc";
+        if (v.mapping == OptimizerFunction::Mapping::Curvature)
+            varJson["mapping"] = "kappa";  // absent means Linear
         varJson["min"] = v.minSi;
         varJson["max"] = v.maxSi;
         QJsonArray cands;
@@ -895,9 +949,14 @@ bool OptimizerWindow::storableWrite(QJsonObject& root, Z::Report*)
         QJsonObject groupJson;
         groupJson["total"] = g.totalSi;
         groupJson["enabled"] = g.enabled;
+        // Absent "kind" means Geometric (files written before the
+        // optical kind existed).
+        if (g.kind == OptimizerFunction::GroupKind::Optical)
+            groupJson["kind"] = "optical";
         QJsonArray membersJson;
-        for (int mi : g.members)
+        for (int pos = 0; pos < g.members.size(); pos++)
         {
+            int mi = g.members.at(pos);
             if (mi < 0 || mi >= _function->variables().size())
                 continue;
             const auto& v = _function->variables().at(mi);
@@ -907,15 +966,23 @@ bool OptimizerWindow::storableWrite(QJsonObject& root, Z::Report*)
             memberJson["global"] = v.isGlobalParam;
             memberJson["elem"] = v.isGlobalParam ? QString() : v.element->label();
             memberJson["param"] = v.param->alias();
+            // Refractive index of this member (optical kind only; absent
+            // means 1.0, i.e. air / free space).
+            if (g.kind == OptimizerFunction::GroupKind::Optical)
+                memberJson["n"] = g.memberNAt(pos);
             membersJson << memberJson;
         }
         groupJson["members"] = membersJson;
         groupsJson << groupJson;
     }
+    QJsonArray snapLibraryJson;
+    for (double r : _function->snapLibrary())
+        snapLibraryJson << r;
     root["function"] = QJsonObject({
         { "variables", varsJson },
         { "targets", targetsJson },
         { "lengthGroups", groupsJson },
+        { "snapLibrary", snapLibraryJson },
         { "lengthUnit", _lengthUnit->alias() },
     });
     return true;
@@ -967,12 +1034,23 @@ bool OptimizerWindow::storableRead(const QJsonObject& root, Z::Report* report)
         var.enabled = varJson["enabled"].toBool(true);
         var.mode = varJson["mode"].toString() == "disc"
             ? OptimizerFunction::VarMode::Discrete : OptimizerFunction::VarMode::Continuous;
+        var.mapping = varJson["mapping"].toString() == "kappa"
+            ? OptimizerFunction::Mapping::Curvature : OptimizerFunction::Mapping::Linear;
         var.minSi = varJson["min"].toDouble(0);
         var.maxSi = varJson["max"].toDouble(0);
         for (const auto& c : varJson["candidates"].toArray())
             var.candidatesSi << c.toDouble();
         var.startSi = param->value().toSi();
         _function->variables() << var;
+    }
+
+    auto snapLibraryJson = funcJson["snapLibrary"].toArray();
+    if (!snapLibraryJson.isEmpty())
+    {
+        QVector<double> library;
+        for (const auto& v : snapLibraryJson)
+            library << v.toDouble();
+        _function->setSnapLibrary(library);
     }
 
     auto groupsJson = funcJson["lengthGroups"].toArray();
@@ -982,6 +1060,9 @@ bool OptimizerWindow::storableRead(const QJsonObject& root, Z::Report* report)
         OptimizerFunction::LengthGroup g;
         g.totalSi = groupJson["total"].toDouble(0);
         g.enabled = groupJson["enabled"].toBool(true);
+        g.kind = groupJson["kind"].toString() == "optical"
+            ? OptimizerFunction::GroupKind::Optical
+            : OptimizerFunction::GroupKind::Geometric;
         for (const auto& memberValue : groupJson["members"].toArray())
         {
             auto memberJson = memberValue.toObject();
@@ -1023,6 +1104,9 @@ bool OptimizerWindow::storableRead(const QJsonObject& root, Z::Report* report)
                 continue;
             }
             g.members << varIndex;
+            // Refractive index of this member (optical kind only; absent
+            // means 1.0). The entries stay parallel to g.members.
+            g.memberN << memberJson["n"].toDouble(1.0);
         }
         // Old files have no "lengthGroups" key (empty array above), so
         // they simply load without a group. A stored group that no longer
@@ -1092,6 +1176,9 @@ OptimizerVariableDlg::OptimizerVariableDlg(Schema* schema, Z::Unit lengthUnit)
     _mode->addItem(tr("离散列表"), int(OptimizerFunction::VarMode::Discrete));
     connect(_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OptimizerVariableDlg::modeChanged);
 
+    _kappaCheck = new QCheckBox(tr("用曲率 κ=1/R 参数化"));
+    _kappaCheck->setToolTip(tr("求解器在曲率 κ=1/R 空间步进而不是在 R 空间步进：平镜附近更平滑，标准镜吸附按 κ 距离度量。仅连续模式的曲率半径 R 可用。"));
+
     _minEdit = new QLineEdit();
     _maxEdit = new QLineEdit();
     _candidatesEdit = new QLineEdit();
@@ -1100,6 +1187,7 @@ OptimizerVariableDlg::OptimizerVariableDlg(Schema* schema, Z::Unit lengthUnit)
 
     auto form = new QFormLayout();
     form->addRow(tr("模式"), _mode);
+    form->addRow(tr(""), _kappaCheck);
     form->addRow(tr("下限"), _minEdit);
     form->addRow(tr("上限"), _maxEdit);
     form->addRow(tr("候选列表"), _candidatesEdit);
@@ -1125,11 +1213,24 @@ void OptimizerVariableDlg::modeChanged(int index)
     _minEdit->setEnabled(continuous);
     _maxEdit->setEnabled(continuous);
     _candidatesEdit->setEnabled(!continuous);
+    refreshKappaCheck();
+}
+
+void OptimizerVariableDlg::refreshKappaCheck()
+{
+    // κ mapping is only available for a continuous-mode curvature radius.
+    auto* param = _elemSelector->selectedParameter();
+    bool available = _mode->currentData().toInt() == int(OptimizerFunction::VarMode::Continuous)
+        && param && param->alias() == QStringLiteral("R");
+    _kappaCheck->setEnabled(available);
+    if (!available)
+        _kappaCheck->setChecked(false);
 }
 
 void OptimizerVariableDlg::guessBounds()
 {
     auto* param = _elemSelector->selectedParameter();
+    refreshKappaCheck();
     if (!param)
         return;
     auto unit = param->value().unit();
@@ -1159,6 +1260,8 @@ void OptimizerVariableDlg::collect()
     _result.element = _elemSelector->selectedElement();
     _result.param = param;
     _result.mode = OptimizerFunction::VarMode(_mode->currentData().toInt());
+    _result.mapping = (_result.mode == OptimizerFunction::VarMode::Continuous && _kappaCheck->isChecked())
+        ? OptimizerFunction::Mapping::Curvature : OptimizerFunction::Mapping::Linear;
     auto unit = param->value().unit();
     Z::Unit dispUnit = (Z::Units::guessDim(unit) == Z::Dims::linear()) ? _lengthUnit : unit;
     if (_result.mode == OptimizerFunction::VarMode::Continuous)
@@ -1179,6 +1282,114 @@ void OptimizerVariableDlg::collect()
             || _result.candidatesSi.isEmpty())
             return WidgetResult::fail(_candidatesEdit, tr("请输入至少一个候选值，用逗号分隔。")).show(this);
     }
+    accept();
+}
+
+//------------------------------------------------------------------------------
+//                              OptimizerSnapDlg
+//------------------------------------------------------------------------------
+
+OptimizerSnapDlg::OptimizerSnapDlg(OptimizerFunction* function, int maxIter, Z::Unit lengthUnit)
+    : RezonatorDialog(DontDeleteOnClose | UseHelpButton), _function(function), _maxIter(maxIter), _lengthUnit(lengthUnit)
+{
+    setWindowTitle(tr("吸附到标准镜"));
+    setObjectName("OptimizerSnapDlg");
+
+    _libraryEdit = new QLineEdit(formatLibrary(_function->snapLibrary(), _lengthUnit));
+    _libraryEdit->setToolTip(tr("标准镜曲率半径库（mm），逗号分隔；0 或 inf 表示平镜。"));
+    _runBtn = new QPushButton(tr("执行吸附"));
+    connect(_runBtn, &QPushButton::clicked, this, &OptimizerSnapDlg::runSnap);
+    _resultLabel = new QLabel();
+    _resultLabel->setWordWrap(true);
+
+    auto info = new QLabel(tr("吸附把每个曲率变量取到 κ 空间最近的两个标准值，枚举全部组合，"
+        "每组冻结曲率、只微调臂长补偿，再取 merit 最小的一组。"
+        "吸附后若所有组合都不稳定，会回退到连续最优结果并给出警告。"));
+    info->setWordWrap(true);
+
+    auto form = new QFormLayout();
+    form->addRow(tr("标准镜库 (%1)").arg(_lengthUnit->name()), _libraryEdit);
+
+    mainLayout()->addLayout(form);
+    mainLayout()->addWidget(_runBtn);
+    mainLayout()->addWidget(_resultLabel);
+    mainLayout()->addWidget(info);
+    mainLayout()->addStretch();
+}
+
+QString OptimizerSnapDlg::formatLibrary(const QVector<double>& librarySi, Z::Unit unit)
+{
+    QStringList parts;
+    for (double r : librarySi)
+    {
+        if (qFuzzyIsNull(r))
+            parts << QStringLiteral("0");
+        else
+            parts << Z::format(unit->fromSi(r));
+    }
+    return parts.join(", ");
+}
+
+bool OptimizerSnapDlg::parseLibrary(const QString& text, Z::Unit unit, QVector<double>& librarySi)
+{
+    librarySi.clear();
+    for (const auto& part : text.split(QRegularExpression(QStringLiteral("[,;]")), Qt::SkipEmptyParts))
+    {
+        QString token = part.trimmed();
+        if (token.isEmpty())
+            continue;
+        if (token.compare(QStringLiteral("inf"), Qt::CaseInsensitive) == 0
+            || token == QStringLiteral("∞"))
+        {
+            librarySi << 0.0;
+            continue;
+        }
+        bool ok = false;
+        double v = token.toDouble(&ok);
+        if (!ok)
+            return false;
+        librarySi << unit->toSi(v);
+    }
+    return !librarySi.isEmpty();
+}
+
+void OptimizerSnapDlg::runSnap()
+{
+    QVector<double> library;
+    if (!parseLibrary(_libraryEdit->text(), _lengthUnit, library))
+    {
+        _resultLabel->setText(tr("标准镜库格式不对：请输入逗号分隔的半径（mm），0 或 inf 表示平镜。"));
+        return;
+    }
+    _function->setSnapLibrary(library);
+    _snapRan = true;
+    _runBtn->setEnabled(false);
+    auto report = _function->snapAndRetune(_maxIter, nullptr, nullptr);
+    if (!report.performed)
+    {
+        _resultLabel->setText(report.warning);
+        _runBtn->setEnabled(true);
+        return;
+    }
+    QString text = tr("连续最优 Merit：%1\n吸附后（未补偿）Merit：%2\n吸附 + 臂长微调后 Merit：%3")
+        .arg(Z::format(report.meritContinuous))
+        .arg(Z::format(report.meritSnappedRaw))
+        .arg(Z::format(report.meritSnappedTuned));
+    if (report.fellBack)
+        text += tr("\n%1").arg(report.warning);
+    else if (!report.warning.isEmpty())
+        text += tr("\n%1").arg(report.warning);
+    _resultLabel->setText(text);
+    _runBtn->setEnabled(true);
+}
+
+void OptimizerSnapDlg::collect()
+{
+    // The library is saved when the snap runs (runSnap); if the user
+    // closes without running, keep any edit they made as well.
+    QVector<double> library;
+    if (parseLibrary(_libraryEdit->text(), _lengthUnit, library))
+        _function->setSnapLibrary(library);
     accept();
 }
 
@@ -1271,9 +1482,16 @@ OptimizerLengthGroupDlg::OptimizerLengthGroupDlg(OptimizerFunction* function, Z:
     const auto& vars = _function->variables();
     const auto& groups = _function->lengthGroups();
     QSet<int> currentMembers;
+    QMap<int, double> currentMemberN;
     if (!groups.isEmpty())
-        for (int mi : groups.first().members)
-            currentMembers << mi;
+    {
+        const auto& g0 = groups.first();
+        for (int pos = 0; pos < g0.members.size(); pos++)
+        {
+            currentMembers << g0.members.at(pos);
+            currentMemberN[g0.members.at(pos)] = g0.memberNAt(pos);
+        }
+    }
     // Members of further groups (if any) cannot be picked here: this
     // dialog edits only the first group, and a variable may belong to at
     // most one group.
@@ -1291,6 +1509,16 @@ OptimizerLengthGroupDlg::OptimizerLengthGroupDlg(OptimizerFunction* function, Z:
         auto* item = new QListWidgetItem(v.displayName(), _memberList);
         item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable);
         item->setData(Qt::UserRole, i);
+        // Refractive index of this member (optical kind): from the
+        // element's own "n" parameter when it has one, 1.0 for free
+        // space, or the stored value when editing an existing group.
+        double n = currentMemberN.value(i, -1.0);
+        if (n < 0)
+        {
+            auto* nParam = OptimizerFunction::refractiveIndexParam(v.element);
+            n = nParam ? nParam->value().toSi() : 1.0;
+        }
+        item->setData(Qt::UserRole + 1, n);
         // No group yet: pre-check every eligible variable -- the common
         // case is "all arm lengths", and unchecking is cheaper than
         // checking one by one.
@@ -1298,9 +1526,28 @@ OptimizerLengthGroupDlg::OptimizerLengthGroupDlg(OptimizerFunction* function, Z:
         item->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
     }
     connect(_memberList, &QListWidget::itemChanged, this, &OptimizerLengthGroupDlg::onSelectionChanged);
+    connect(_memberList, &QListWidget::itemSelectionChanged, this, &OptimizerLengthGroupDlg::onMemberSelected);
+
+    _kindGeometric = new QRadioButton(tr("几何长度（固定物理总长）"));
+    _kindOptical = new QRadioButton(tr("光程（固定总光程，即固定重频）"));
+    bool optical = !groups.isEmpty()
+        && groups.first().kind == OptimizerFunction::GroupKind::Optical;
+    _kindGeometric->setChecked(!optical);
+    _kindOptical->setChecked(optical);
+    connect(_kindGeometric, &QRadioButton::toggled, this, &OptimizerLengthGroupDlg::onKindChanged);
+    connect(_kindOptical, &QRadioButton::toggled, this, &OptimizerLengthGroupDlg::onKindChanged);
 
     _totalEdit = new QLineEdit();
     connect(_totalEdit, &QLineEdit::textEdited, this, &OptimizerLengthGroupDlg::onTotalEdited);
+
+    _totalLabel = new QLabel();
+    _repRateLabel = new QLabel();
+
+    _memberNLabel = new QLabel(tr("选中成员的折射率 n"));
+    _memberNEdit = new QLineEdit();
+    _memberNEdit->setToolTip(tr("该成员所在介质的折射率：空气/自由空间为 1，晶体、透镜等介质取元件的折射率参数；"
+        "改这里只改本组的折射率，不改元件参数，也不能作为优化变量。"));
+    connect(_memberNEdit, &QLineEdit::textEdited, this, &OptimizerLengthGroupDlg::onMemberNEdited);
 
     auto clearBtn = new QPushButton(tr("清除约束"));
     clearBtn->setEnabled(!groups.isEmpty());
@@ -1310,16 +1557,26 @@ OptimizerLengthGroupDlg::OptimizerLengthGroupDlg(OptimizerFunction* function, Z:
     _hintLabel->setWordWrap(true);
 
     auto form = new QFormLayout();
-    form->addRow(tr("固定总长 (%1)").arg(_lengthUnit->name()), _totalEdit);
+    form->addRow(_totalLabel, _totalEdit);
+    form->addRow(_repRateLabel, new QLabel());
+    form->addRow(_memberNLabel, _memberNEdit);
     form->addRow(tr(""), clearBtn);
 
     auto info = new QLabel(tr("仅连续模式的长度参数可选（不含曲率 R / 焦距 F）。"
         "组内最后一个勾选的变量为从属变量：优化时它的值自动取“总长 − 其余成员”，"
-        "从属变量超出范围时该次评估会被惩罚、搜索自动避开。"));
+        "从属变量超出范围时该次评估会被惩罚、搜索自动避开。"
+        "光程模式下从属变量取“（总光程 − 其余成员光程）÷ 从属变量折射率”，"
+        "总光程固定即等效于固定激光重复频率。"));
     info->setWordWrap(true);
+
+    auto kindLayout = new QHBoxLayout();
+    kindLayout->addWidget(_kindGeometric);
+    kindLayout->addWidget(_kindOptical);
+    kindLayout->addStretch();
 
     mainLayout()->addWidget(new QLabel(tr("选择要固定总长的变量：")));
     mainLayout()->addWidget(_memberList);
+    mainLayout()->addLayout(kindLayout);
     mainLayout()->addLayout(form);
     mainLayout()->addWidget(_hintLabel);
     mainLayout()->addWidget(info);
@@ -1335,10 +1592,48 @@ OptimizerLengthGroupDlg::OptimizerLengthGroupDlg(OptimizerFunction* function, Z:
         // Editing an existing group: keep its total, do not recompute.
         _totalEdit->setText(Z::format(_lengthUnit->fromSi(groups.first().totalSi)));
         _totalEdited = true;
+        refreshKindWidgets();
         onSelectionChanged();
     }
     else
+    {
+        refreshKindWidgets();
         refreshTotalFromSelection();
+    }
+    onMemberSelected();
+}
+
+void OptimizerLengthGroupDlg::refreshKindWidgets()
+{
+    bool optical = _kindOptical->isChecked();
+    _totalLabel->setText(optical
+        ? tr("固定总光程 (%1)").arg(_lengthUnit->name())
+        : tr("固定总长 (%1)").arg(_lengthUnit->name()));
+    _memberNLabel->setVisible(optical);
+    _memberNEdit->setVisible(optical);
+    _repRateLabel->setVisible(optical);
+    refreshRepRateLabel();
+}
+
+void OptimizerLengthGroupDlg::refreshRepRateLabel()
+{
+    if (!_kindOptical->isChecked())
+    {
+        _repRateLabel->setText(QString());
+        return;
+    }
+    bool ok = false;
+    double total = _totalEdit->text().toDouble(&ok);
+    if (!ok)
+    {
+        _repRateLabel->setText(QString());
+        return;
+    }
+    double totalSi = _lengthUnit->toSi(total);
+    double rate = OptimizerFunction::repetitionRateHz(totalSi, _function->schema()->tripType());
+    _repRateLabel->setText(rate > 0
+        ? tr("等效重频约 %1 MHz").arg(Z::format(rate / 1e6))
+        : tr("等效重频 —"));
 }
 
 void OptimizerLengthGroupDlg::refreshTotalFromSelection()
@@ -1347,6 +1642,7 @@ void OptimizerLengthGroupDlg::refreshTotalFromSelection()
         return;
     double sum = 0.0;
     const auto& vars = _function->variables();
+    bool optical = _kindOptical->isChecked();
     for (int row = 0; row < _memberList->count(); row++)
     {
         auto* item = _memberList->item(row);
@@ -1354,10 +1650,14 @@ void OptimizerLengthGroupDlg::refreshTotalFromSelection()
             continue;
         int vi = item->data(Qt::UserRole).toInt();
         if (vi >= 0 && vi < vars.size() && vars.at(vi).param)
-            sum += vars.at(vi).param->value().toSi();
+        {
+            double l = vars.at(vi).param->value().toSi();
+            sum += optical ? item->data(Qt::UserRole + 1).toDouble() * l : l;
+        }
     }
     QSignalBlocker blocker(_totalEdit);
     _totalEdit->setText(Z::format(_lengthUnit->fromSi(sum)));
+    refreshRepRateLabel();
 }
 
 void OptimizerLengthGroupDlg::onSelectionChanged()
@@ -1374,14 +1674,59 @@ void OptimizerLengthGroupDlg::onSelectionChanged()
             break;
         }
     }
+    bool optical = _kindOptical->isChecked();
     _hintLabel->setText(depName.isEmpty()
         ? tr("请至少勾选 2 个变量。")
-        : tr("从属变量：%1（优化时自动取“总长 − 其余成员”）。").arg(depName));
+        : optical
+            ? tr("从属变量：%1（优化时自动取“（总光程 − 其余成员光程）÷ 从属折射率”）。").arg(depName)
+            : tr("从属变量：%1（优化时自动取“总长 − 其余成员”）。").arg(depName));
 }
 
 void OptimizerLengthGroupDlg::onTotalEdited()
 {
     _totalEdited = true;
+    refreshRepRateLabel();
+}
+
+void OptimizerLengthGroupDlg::onKindChanged()
+{
+    refreshKindWidgets();
+    // The total is the same number in a different meaning (physical
+    // length vs optical path): recompute it from the selection unless
+    // the user already typed a value by hand.
+    if (!_totalEdited)
+        refreshTotalFromSelection();
+    onSelectionChanged();
+}
+
+void OptimizerLengthGroupDlg::onMemberSelected()
+{
+    auto selected = _memberList->selectedItems();
+    bool optical = _kindOptical->isChecked();
+    _memberNEdit->setEnabled(optical && !selected.isEmpty());
+    if (selected.isEmpty())
+    {
+        QSignalBlocker blocker(_memberNEdit);
+        _memberNEdit->setText(QString());
+        return;
+    }
+    QSignalBlocker blocker(_memberNEdit);
+    _memberNEdit->setText(Z::format(selected.first()->data(Qt::UserRole + 1).toDouble()));
+}
+
+void OptimizerLengthGroupDlg::onMemberNEdited()
+{
+    auto selected = _memberList->selectedItems();
+    if (selected.isEmpty())
+        return;
+    bool ok = false;
+    double n = _memberNEdit->text().toDouble(&ok);
+    if (!ok)
+        return;
+    selected.first()->setData(Qt::UserRole + 1, n);
+    if (!_totalEdited)
+        refreshTotalFromSelection();
+    refreshRepRateLabel();
 }
 
 void OptimizerLengthGroupDlg::clearGroup()
@@ -1398,13 +1743,27 @@ void OptimizerLengthGroupDlg::collect()
         return;
     }
     QVector<int> members;
+    QVector<double> memberN;
     for (int row = 0; row < _memberList->count(); row++)
     {
         auto* item = _memberList->item(row);
         if (item->checkState() == Qt::Checked)
+        {
             members << item->data(Qt::UserRole).toInt();
+            memberN << item->data(Qt::UserRole + 1).toDouble();
+        }
     }
-    std::sort(members.begin(), members.end());
+    // Keep members sorted by variable index; memberN follows.
+    QVector<int> order(members.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return members.at(a) < members.at(b); });
+    QVector<int> sortedMembers;
+    QVector<double> sortedN;
+    for (int idx : order)
+    {
+        sortedMembers << members.at(idx);
+        sortedN << memberN.at(idx);
+    }
 
     bool ok = false;
     double total = _totalEdit->text().toDouble(&ok);
@@ -1412,9 +1771,13 @@ void OptimizerLengthGroupDlg::collect()
         return WidgetResult::fail(_totalEdit, tr("请输入有效的固定总长。")).show(this);
 
     OptimizerFunction::LengthGroup group;
-    group.members = members;
+    group.members = sortedMembers;
+    group.memberN = sortedN;
     group.totalSi = _lengthUnit->toSi(total);
     group.enabled = true;
+    group.kind = _kindOptical->isChecked()
+        ? OptimizerFunction::GroupKind::Optical
+        : OptimizerFunction::GroupKind::Geometric;
     // When editing the existing first group, skip it in the overlap check.
     int skip = _function->lengthGroups().isEmpty() ? -1 : 0;
     QString err = _function->validateGroup(group, skip);

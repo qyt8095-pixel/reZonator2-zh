@@ -2,7 +2,9 @@
 #define OPTIMIZER_FUNCTION_H
 
 #include "FunctionBase.h"
+#include "../core/CommonTypes.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -64,7 +66,49 @@ public:
     /// and Nelder-Mead runs together).
     static constexpr int MAX_TOTAL_EVALUATIONS = 50000;
 
+    /// Global-sampling budget: the deterministic prescreen (Halton points
+    /// plus fixed-seed pseudo-random starts) may use at most a quarter of
+    /// the total evaluation budget; the rest is shared by the Nelder-Mead
+    /// refinements of the discrete branches (see run()).
+    static constexpr int PRESCREEN_BUDGET = MAX_TOTAL_EVALUATIONS / 4;
+
+    /// Multi-start refinement: at most this many distinct prescreen starts
+    /// are refined with Nelder-Mead per discrete combination.
+    static constexpr int MAX_MULTISTART_POINTS = 3;
+
+    /// Minimum normalized-space Euclidean separation between two
+    /// multi-start points (duplicate starts closer than this are dropped).
+    static constexpr double MULTISTART_MIN_SEPARATION = 0.08;
+
+    /// Fixed seed of the deterministic multi-start sampler. The engine is
+    /// std::mt19937_64 with a hand-written [0,1) conversion (see
+    /// OptimizerFunction.cpp); std::uniform_real_distribution and
+    /// QRandomGenerator are deliberately not used, so the sequence is
+    /// identical on every platform and every run.
+    static constexpr uint64_t MULTISTART_SEED = 0x9E3779B97F4A7C15ULL;
+
+    /// Curvature mapping: |κ| at or below this value (SI, 1/m) counts as a
+    /// flat mirror. 1e-3 /m is 1e-6 /mm.
+    static constexpr double KAPPA_FLAT_DEADZONE = 1e-3;
+
+    /// Radius written back for a flat mirror (SI, meters): 1e6 mm.
+    /// Its κ = 1e-6 /mm sits exactly on the flat dead-zone boundary, so
+    /// reading it back normalizes to κ = 0.
+    static constexpr double FLAT_MIRROR_R_SI = 1000.0;
+
+    /// Speed of light (m/s), for the equivalent repetition rate of a
+    /// fixed-optical-path group.
+    static constexpr double SPEED_OF_LIGHT_SI = 299792458.0;
+
     enum class VarMode { Continuous, Discrete };
+
+    /// How a continuous variable is parameterized for the solver.
+    /// Linear is the original behaviour (uniform steps in the SI value).
+    /// Curvature optimizes κ = 1/R instead of R: κ crosses zero smoothly
+    /// at the flat mirror, so the solver steps uniformly in optical power
+    /// instead of stalling near R = ±∞. Only for continuous-mode R
+    /// variables; discrete variables always use Linear.
+    enum class Mapping { Linear, Curvature };
 
     struct Variable
     {
@@ -73,6 +117,7 @@ public:
         bool enabled = true;
         bool isGlobalParam = false;     ///< True when param belongs to schema global parameters.
         VarMode mode = VarMode::Continuous;
+        Mapping mapping = Mapping::Linear;
         double minSi = 0;               ///< Continuous mode: lower bound (SI).
         double maxSi = 0;               ///< Continuous mode: upper bound (SI).
         QVector<double> candidatesSi;   ///< Discrete mode: candidate values (SI).
@@ -89,23 +134,48 @@ public:
 
         The LAST enabled member (in variable-table order) is the dependent
         variable: it is not a free search dimension, its value is always
-        computed as totalSi minus the other members (enabled members take
-        their current search values, disabled members keep their current
-        schema values). The Nelder-Mead vector therefore contains only the
-        remaining enabled members. If the computed dependent value falls
-        outside its [minSi, maxSi] range, the evaluation returns the group
-        penalty (see GROUP_PENALTY_BASE), so the search steers away from
-        the infeasible region instead of going blind on a flat plateau.
+        computed from the group's fixed total (see below). The Nelder-Mead
+        vector therefore contains only the remaining enabled members. If
+        the computed dependent value falls outside its [minSi, maxSi]
+        range, the evaluation returns the group penalty (see
+        GROUP_PENALTY_BASE), so the search steers away from the infeasible
+        region instead of going blind on a flat plateau.
+
+        Kind::Geometric pins the physical total length:
+            L_dep = totalSi - sum(L_i).
+        Kind::Optical pins the total optical path (single pass), which
+        pins the repetition rate of a mode-locked cavity:
+            L_dep = (totalSi - sum(n_i * L_i)) / n_dep.
+        Each member carries its refractive index n (memberN, parallel to
+        members; a missing entry defaults to 1.0, i.e. air / free space).
+        For a medium member n comes from the element's own refractive
+        index parameter ("n") and may be overridden per member in the UI;
+        n itself must never be an optimization variable (validate()
+        rejects that). The optical path of a member is n * L with L the
+        member's length parameter: for a Brewster crystal this is correct
+        only when L is the in-crystal path length, not the normal
+        thickness -- see the note in OptimizerFunction.cpp.
 
         Members must be continuous-mode length variables (linear
         dimension, not a curvature R or focal length F); the same variable
         may belong to at most one group. See validateGroup().
     */
+    enum class GroupKind { Geometric, Optical };
+
     struct LengthGroup
     {
         QVector<int> members;   ///< Indices into _vars, in table order.
-        double totalSi = 0;     ///< Fixed total length (SI, meters).
+        QVector<double> memberN; ///< Per-member refractive index (Optical kind); missing entries are 1.0.
+        double totalSi = 0;     ///< Fixed total length (SI, meters) or total optical path (SI, meters).
         bool enabled = true;
+        GroupKind kind = GroupKind::Geometric;
+
+        /// Refractive index of the member at position `pos` in members
+        /// (1.0 when the group is Geometric or the entry is missing).
+        double memberNAt(int pos) const
+        {
+            return (pos >= 0 && pos < memberN.size()) ? memberN.at(pos) : 1.0;
+        }
     };
 
     struct Target
@@ -121,6 +191,20 @@ public:
         QString displayName() const;
     };
 
+    /// Report of one standard-mirror snap + retune pass (see
+    /// snapAndRetune). The three merits let the user judge the price of
+    /// using stock mirrors: meritContinuous <= meritSnappedTuned <=
+    /// meritSnappedRaw (up to solver tolerance).
+    struct SnapReport
+    {
+        bool performed = false;   ///< A snap pass ran (even if it fell back).
+        bool fellBack = false;    ///< Every snapped combination was unstable: kept the continuous optimum.
+        double meritContinuous = 0; ///< Merit of the continuous optimum before snapping.
+        double meritSnappedRaw = 0; ///< Merit of the chosen snapped combination before retuning the arms.
+        double meritSnappedTuned = 0; ///< Merit of the chosen combination after retuning the arms.
+        QString warning;          ///< Non-empty when the snap was skipped or fell back.
+    };
+
     struct RunResult
     {
         QVector<double> bestValuesSi;   ///< Best parameter values (SI, one per variable).
@@ -130,7 +214,36 @@ public:
         bool converged = false;
         bool stopped = false;
         bool budgetExceeded = false;    ///< Stopped early: evaluation budget exhausted.
+        SnapReport snap;                ///< Standard-mirror snap report (performed == false when snap was not run).
     };
+
+    /// Curvature κ = 1/R in SI (1/m).
+    static double kappaFromR(double rSi) { return 1.0 / rSi; }
+
+    /// R in SI (m) for a curvature κ in SI (1/m). |κ| at or below the
+    /// flat dead zone returns FLAT_MIRROR_R_SI instead of ±∞.
+    static double rFromKappa(double kappaSi);
+
+    /// Nearest standard radius to rStarSi, measured in κ space
+    /// (|κ_std - κ*|). A library entry of 0 means a flat mirror
+    /// (κ = 0). Returns FLAT_MIRROR_R_SI when the nearest entry is flat,
+    /// and 0 when the library is empty.
+    static double snapRadiusKappa(double rStarSi, const QVector<double>& librarySi);
+
+    /// Default standard-mirror library (SI, meters): ±100/±150/±200/
+    /// ±300/±500 mm and flat (0). Matches the design document.
+    static QVector<double> defaultSnapLibrary();
+
+    /// The element's refractive index parameter ("n") when the element is
+    /// a range element (free space, plate, crystal, ...), else nullptr.
+    /// Free space has n = 1; a medium element carries its own n.
+    static Z::Parameter* refractiveIndexParam(Element* elem);
+
+    /// Equivalent repetition rate (Hz) of a fixed single-pass optical
+    /// path: c / (2 * OPL) for a standing-wave cavity, c / OPL for a ring
+    /// cavity, 0 when the trip type has no repetition rate. OPL <= 0
+    /// returns 0.
+    static double repetitionRateHz(double oplSi, TripType tripType);
 
 public:
     explicit OptimizerFunction(Schema* schema);
@@ -142,6 +255,11 @@ public:
     const QVector<Target>& targets() const { return _targets; }
     QVector<LengthGroup>& lengthGroups() { return _groups; }
     const QVector<LengthGroup>& lengthGroups() const { return _groups; }
+
+    /// Standard-mirror library used by snapAndRetune (radii in SI, 0
+    /// means a flat mirror). Defaults to defaultSnapLibrary().
+    const QVector<double>& snapLibrary() const { return _snapLibrarySi; }
+    void setSnapLibrary(const QVector<double>& librarySi) { _snapLibrarySi = librarySi; }
 
     /// Validates one length group; returns an error message or empty string.
     /// The same rules are enforced by the UI when a group is created and by
@@ -187,6 +305,21 @@ public:
     /// onProgress(merit) is called after every evaluation, if given.
     RunResult run(int maxIter, const bool* stopFlag, std::function<void(double)> onProgress = {});
 
+    /// Standard-mirror snap + arm retune, run after a successful run():
+    /// every continuous curvature variable is snapped to one of its two
+    /// κ-nearest standard radii, all 2^m combinations are enumerated,
+    /// each combination is retuned (arm lengths only, same length-group /
+    /// optical-path constraints, Nelder-Mead from the continuous optimum)
+    /// and the combination with the smallest tuned merit wins. When the
+    /// win is stable, _last is updated to the snapped values (apply()
+    /// then applies them) and the returned report carries the three
+    /// merits; when every combination is unstable, _last is left alone
+    /// and the report says so (fellBack). Requires a previous run() with
+    /// a stable result. No-op (with a warning) when there is no result,
+    /// no curvature variable, or an empty library.
+    SnapReport snapAndRetune(int maxIter, const bool* stopFlag,
+                             std::function<void(double)> onProgress = {});
+
     /// Writes the best values found by run() into the schema parameters.
     void apply();
 
@@ -197,9 +330,23 @@ private:
     struct OptimizationSession;
     struct TargetCalc;
 
+    /// RAII guard for the evaluation session: endSession() (which
+    /// restores every touched parameter, dependents included, from the
+    /// backups taken in beginSession()) runs when the guard goes out of
+    /// scope, so an early return or an exception inside run() or
+    /// snapAndRetune() can no longer leave the schema parameters
+    /// modified. endSession() itself is idempotent, so calling it
+    /// explicitly as well is harmless.
+    struct SessionGuard
+    {
+        OptimizerFunction* func = nullptr;
+        ~SessionGuard();
+    };
+
     QVector<Variable> _vars;
     QVector<Target> _targets;
     QVector<LengthGroup> _groups;
+    QVector<double> _snapLibrarySi = defaultSnapLibrary();
     RunResult _last;
     bool _hasResult = false;
     std::unique_ptr<OptimizationSession> _session;
@@ -220,28 +367,50 @@ private:
     void resetTargetCurrents();
     double normValue(int varIndex, double valueSi) const;
     double denormValue(int varIndex, double x01) const;
+    /// κ interval [kMin, kMax] (SI, 1/m) of a Curvature-mapped variable,
+    /// derived from its R bounds [minSi, maxSi] (same sign, never
+    /// crossing zero). The magnitude is set by the smallest |R|.
+    void kappaBounds(int varIndex, double& kMin, double& kMax) const;
+    /// Normalized Euclidean distance between two points in the free
+    /// continuous space (equal weight per dimension; the space is already
+    /// scaled to [0,1] per variable). Used to de-duplicate multi-start
+    /// points.
+    static double normalizedDistance(const std::vector<double>& a, const std::vector<double>& b);
     /// Normalized Euclidean distance of a parameter set from the pre-run
     /// values (one unit per variable range). Used as a tie-break: among
     /// points with (nearly) equal merit, the closest to the start wins,
     /// i.e. the optimizer changes the cavity as little as possible.
     double distanceFromStart(const QVector<double>& valuesSi) const;
     QVector<QVector<double>> discreteCombos() const;
-    /// Coarse deterministic prescreen of the continuous space (12 Halton
-    /// points). Returns the best normalized point found and its merit;
-    /// returns empty when every sampled point is unstable.
-    std::vector<double> prescreenStableStart(const QVector<double>& baseValuesSi,
-                                             const QVector<int>& contIdx, int& evals,
-                                             double& bestMerit);
+    /// Deterministic global sampling of the continuous space: 12 Halton
+    /// points plus 12 fixed-seed mt19937_64 points (see MULTISTART_SEED).
+    /// Stops early when the shared prescreen budget (PRESCREEN_BUDGET,
+    /// counted in `prescreenEvals` across all discrete combinations) is
+    /// exhausted. Returns the stable points (merit < UNSTABLE_BASE)
+    /// sorted by merit and de-duplicated (minimum normalized separation
+    /// MULTISTART_MIN_SEPARATION), at most MAX_MULTISTART_POINTS of them;
+    /// `bestMerit` is the best merit over ALL sampled points (stable or
+    /// not, +inf when nothing was sampled). An empty return means no
+    /// stable start was found in the sampled points.
+    std::vector<std::vector<double>> prescreenStableStarts(
+        const QVector<double>& baseValuesSi, const QVector<int>& contIdx,
+        int& prescreenEvals, double& bestMerit);
     RunResult solveCombo(const QVector<double>& baseValuesSi, const QVector<int>& contIdx,
                          int maxIter, const bool* stopFlag,
                          const std::function<void(double)>& onProgress,
                          int& totalEvals, int& totalIters,
-                         std::vector<double>& prescreenBestX, double& prescreenBestMerit);
+                         std::vector<double>& prescreenBestX, double& prescreenBestMerit,
+                         int& prescreenEvals, int nmEvalBudget);
     RunResult runNelderMead(const QVector<double>& baseValuesSi, const QVector<int>& contIdx,
                             const std::vector<double>& x0,
                             int maxIter, const bool* stopFlag,
                             const std::function<void(double)>& onProgress,
-                            int& totalEvals, int& totalIters);
+                            int& totalEvals, int& totalIters,
+                            int evalCeiling = -1);
+    /// The two library radii nearest to rStarSi in κ space (up to two
+    /// entries; fewer when the library is smaller). A library entry of 0
+    /// means a flat mirror and is returned as FLAT_MIRROR_R_SI.
+    static QVector<double> nearestTwoKappa(double rStarSi, const QVector<double>& librarySi);
 };
 
 #endif // OPTIMIZER_FUNCTION_H

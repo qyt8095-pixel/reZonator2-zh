@@ -10,11 +10,13 @@
 #include <QTableWidget>
 
 QT_BEGIN_NAMESPACE
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
+class QRadioButton;
 class QSpinBox;
 QT_END_NAMESPACE
 
@@ -75,6 +77,7 @@ private slots:
     void stopOptimization();
     void applyResult();
     void revertResult();
+    void snapAndRetune();
     void addVariable();
     void removeVariable();
     void addTarget();
@@ -129,6 +132,7 @@ private:
     QPushButton* _btnAddVar;
     QPushButton* _btnRemoveVar;
     QPushButton* _btnLengthGroup;
+    QPushButton* _btnSnap;
     QLabel* _lengthGroupLabel;
     QPushButton* _btnAddTarget;
     QPushButton* _btnRemoveTarget;
@@ -196,6 +200,7 @@ public:
         Element* element = nullptr;
         Z::Parameter* param = nullptr;
         OptimizerFunction::VarMode mode = OptimizerFunction::VarMode::Continuous;
+        OptimizerFunction::Mapping mapping = OptimizerFunction::Mapping::Linear;
         double minSi = 0;
         double maxSi = 0;
         QVector<double> candidatesSi;
@@ -221,12 +226,14 @@ private:
     Z::Unit _lengthUnit;
     ElemAndParamSelector* _elemSelector;
     QComboBox* _mode;
+    QCheckBox* _kappaCheck;
     QLineEdit* _minEdit;
     QLineEdit* _maxEdit;
     QLineEdit* _candidatesEdit;
     QLabel* _unitLabel;
 
     void populate();
+    void refreshKappaCheck();
 };
 
 //------------------------------------------------------------------------------
@@ -281,6 +288,13 @@ private:
     by hand. On accept the group is validated with
     OptimizerFunction::validateGroup(); an invalid group keeps the dialog
     open with a warning instead of being silently accepted.
+
+    Two kinds: geometric (fixed physical total length) and optical
+    (fixed total optical path, i.e. fixed repetition rate). For the
+    optical kind every member carries a refractive index n (defaulted
+    from the element's own "n" parameter, 1.0 for free space, editable
+    per member), the total is the optical path, and the dialog shows the
+    equivalent repetition rate.
 */
 class OptimizerLengthGroupDlg : public RezonatorDialog
 {
@@ -306,6 +320,9 @@ protected slots:
 private slots:
     void onSelectionChanged();
     void onTotalEdited();
+    void onKindChanged();
+    void onMemberSelected();
+    void onMemberNEdited();
     void clearGroup();
 
 private:
@@ -314,10 +331,57 @@ private:
     Z::Unit _lengthUnit;
     QListWidget* _memberList;
     QLineEdit* _totalEdit;
+    QLabel* _totalLabel;
     QLabel* _hintLabel;
+    QLabel* _repRateLabel;
+    QRadioButton* _kindGeometric;
+    QRadioButton* _kindOptical;
+    QLineEdit* _memberNEdit;
+    QLabel* _memberNLabel;
     bool _totalEdited = false;
 
     void refreshTotalFromSelection();
+    void refreshKindWidgets();
+    void refreshRepRateLabel();
+};
+
+//------------------------------------------------------------------------------
+
+/**
+    Dialog for the standard-mirror snap: edits the stock curvature
+    library and runs the snap + arm retune pass on the last optimization
+    result (see OptimizerFunction::snapAndRetune). The library is a
+    comma-separated list of radii in mm; 0 (or "inf") means a flat
+    mirror. The three merits (continuous optimum, snapped raw, snapped
+    retuned) are shown after the run.
+*/
+class OptimizerSnapDlg : public RezonatorDialog
+{
+    Q_OBJECT
+
+public:
+    explicit OptimizerSnapDlg(OptimizerFunction* function, int maxIter, Z::Unit lengthUnit);
+
+protected:
+    QString helpTopic() const override { return OptimizerFunction::help_topic(); }
+
+protected slots:
+    void collect() override;
+
+private slots:
+    void runSnap();
+
+private:
+    OptimizerFunction* _function;
+    int _maxIter;
+    Z::Unit _lengthUnit;
+    QLineEdit* _libraryEdit;
+    QLabel* _resultLabel;
+    QPushButton* _runBtn;
+    bool _snapRan = false;
+
+    static QString formatLibrary(const QVector<double>& librarySi, Z::Unit unit);
+    static bool parseLibrary(const QString& text, Z::Unit unit, QVector<double>& librarySi);
 };
 
 #endif // OPTIMIZER_WINDOW_H
