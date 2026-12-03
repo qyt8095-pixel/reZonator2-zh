@@ -168,7 +168,7 @@ void OptimizerWindow::createContent()
     connect(_btnRevert, &QPushButton::clicked, this, &OptimizerWindow::revertResult);
     _maxIter = new QSpinBox();
     _maxIter->setRange(10, 10000);
-    _maxIter->setValue(500);
+    _maxIter->setValue(5000);
     _maxIter->setToolTip(tr("Nelder-Mead 最大迭代次数（每个连续变量组合）"));
     _meritLabel = new QLabel(tr("Merit：—"));
 
