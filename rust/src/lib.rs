@@ -1,10 +1,12 @@
 //! Paraxial optics. All lengths are in metres, angles in radians.
 pub use num_complex::Complex64 as Complex;
 use std::f64::consts::PI;
+mod ffi;
 pub mod grin;
 pub mod schema;
 pub mod trip;
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix {
     pub a: Complex,
@@ -25,6 +27,7 @@ impl std::ops::Mul for Matrix {
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Beam {
     pub radius: f64,
