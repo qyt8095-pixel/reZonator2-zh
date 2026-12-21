@@ -30,4 +30,15 @@ cargo test --locked --no-default-features
 
 数值测试使用仓库内的示例和原版参考值。文件编辑测试在临时目录中检查保存、重载和元件引用。测试无需显示器。桌面交互仍需实际运行验证。
 
-本分支在 Linux x86_64 上做过发布构建和虚拟显示器测试。Windows、macOS 的结果需在对应系统验证。
+本分支在 Linux x86_64 上做过发布构建和虚拟显示器测试。Windows x64 交叉构建产物已在 Wine 10 下进行命令行和中文界面验证。尚未在原生 Windows 或 macOS 上运行。
+
+## 交叉构建 Windows 版
+
+安装 MinGW-w64 x86_64 工具链并将其加入 PATH。若发行版的链接器带有额外后缀，可将环境变量 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` 设为其可执行文件名。
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --locked --target x86_64-pc-windows-gnu
+```
+
+产物位于 `target/x86_64-pc-windows-gnu/release/rezonator.exe`。直接双击打开桌面版，或在命令行指定 `--gui bin/examples/ring.rez` 打开环形腔。

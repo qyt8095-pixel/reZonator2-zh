@@ -11,7 +11,7 @@ fn number(x: f64) -> String {
         format!("{x:.4}")
     }
 }
-fn axis_controls(ui: &mut Ui, id: &str, doc: &Value, axis: &mut Sweep) -> bool {
+pub(super) fn axis_controls(ui: &mut Ui, id: &str, doc: &Value, axis: &mut Sweep) -> bool {
     let mut changed = false;
     let i = axis.element;
     let label = doc["elements"][i]["label"].as_str().unwrap_or("选择参数");
@@ -51,7 +51,7 @@ fn axis_controls(ui: &mut Ui, id: &str, doc: &Value, axis: &mut Sweep) -> bool {
         .add(egui::DragValue::new(&mut axis.end).speed(0.1))
         .changed();
     ui.label(
-        doc["elements"][i]["params"][&axis.key]["unit"]
+        doc["elements"][axis.element]["params"][&axis.key]["unit"]
             .as_str()
             .unwrap_or(""),
     );

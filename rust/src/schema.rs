@@ -29,7 +29,7 @@ pub(crate) fn value(param: &Value, key: &str) -> Result<f64> {
     Ok(x * unit_scale(param)?)
 }
 
-fn unit_scale(param: &Value) -> Result<f64> {
+pub(crate) fn unit_scale(param: &Value) -> Result<f64> {
     let scale = match param["unit"].as_str().ok_or("缺少单位")? {
         "m" | "rad" | "none" | "inv_m2" | "inv_m3" | "inv_m" => 1.,
         "Ao" => 1e-10,

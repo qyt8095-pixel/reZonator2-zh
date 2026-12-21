@@ -94,6 +94,9 @@ impl Studio {
                     {
                         self.history(true)
                     }
+                    if ui.button("多参数优化").clicked() {
+                        self.optimizer = Some(optimize::Editor::new(self));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("光路设置").clicked() {
                             self.show_settings = true;

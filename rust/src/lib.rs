@@ -113,5 +113,6 @@ impl Beam {
         }
     }
 }
+pub mod optimizer;
 pub mod project;
 pub mod study;

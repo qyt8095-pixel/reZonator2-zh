@@ -40,8 +40,8 @@ impl Sweep {
         p["expr"] = "".into();
         Ok(())
     }
-    fn check(&self) -> Result<()> {
-        if !self.start.is_finite() || !self.end.is_finite() || self.start >= self.end {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(self.end - self.start).is_finite() || self.start >= self.end {
             return Err("扫描终点必须大于起点".into());
         }
         Ok(())

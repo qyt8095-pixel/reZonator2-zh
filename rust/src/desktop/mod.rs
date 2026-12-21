@@ -7,6 +7,7 @@ use rezonator::{
 };
 use serde_json::Value;
 use std::{fs, path::PathBuf};
+mod optimize;
 mod panels;
 mod plot;
 
@@ -119,6 +120,7 @@ struct Studio {
     notice: String,
     error: Option<String>,
     show_settings: bool,
+    optimizer: Option<optimize::Editor>,
 }
 fn dialog() -> FileDialog {
     let mut dialog = FileDialog::new();
@@ -171,6 +173,7 @@ impl Studio {
             notice: "就绪".into(),
             error: None,
             show_settings: false,
+            optimizer: None,
         }
     }
     fn reset(&mut self, doc: Value, path: Option<PathBuf>) {
@@ -364,6 +367,7 @@ impl eframe::App for Studio {
         }
         self.header(ctx);
         self.settings(ctx);
+        self.optimizer(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.colored_label(
