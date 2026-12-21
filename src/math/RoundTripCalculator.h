@@ -103,9 +103,6 @@ private:
     QVector<RoundTripElemInfo> _roundTrip;
 
     bool _splitRange = false;
-    void calcRoundTripSW(const QList<Element*>& elems);
-    void calcRoundTripRR(const QList<Element*>& elems);
-    void calcRoundTripSP(const QList<Element*>& elems);
     void collectMatrices();
     void collectMatricesSP();
 

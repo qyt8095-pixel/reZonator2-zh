@@ -1,0 +1,11 @@
+[package]
+name = "rezonator"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+num-complex = "0.4"
+serde_json = "1"

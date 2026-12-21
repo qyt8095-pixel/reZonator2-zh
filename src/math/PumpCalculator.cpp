@@ -1,6 +1,6 @@
 #include "PumpCalculator.h"
 
-#include "../core/Math.h"
+#include "../core/RustOptics.h"
 #include "../core/Pump.h"
 #include "../core/Protocol.h"
 
@@ -157,37 +157,11 @@ class PumpCalculatorImpl final
     {
         const double lambda = wavelen / ior;
 
-        // In Gerrard and Burch's "Introduction to matric methods in optics"
-        // q is defined as 1/q = 1/R + i*lambda/pi/w^2
-        // while in Seigman's "Lasers" and in Yariv's "Quantum electronics"
-        // it is defined as 1/q = 1/R - i*lambda/pi/w^2 (negative imaginary part)
-        // Both definitions are transformed by matrices in the same way
-        // and give positive or negative imaginary part respectively.
-        // See bin/test_files/complex_pump.rez
-        // That's way we use qAbs(q_inv.imag() in calculations below.
-        Complex q_cur = matrix.multComplexBeam(inputQ);
-        Complex q_inv = 1.0 / q_cur;
+        const Complex q = matrix.multComplexBeam(inputQ);
         if (protocol)
-            Z_INFO(id << "Q =" << Z::str(q_cur) << "| 1/Q =" << Z::str(q_inv))
-        const double R = 1.0 / q_inv.real();
-        const double w_equiv_2 = lambda / M_PI / qAbs(q_inv.imag());
-        const double w_hyper = sqrt(w_equiv_2 * MI);
-
-        // see GaussCalculator for next formulas
-        // calc_Z_from_R_W_MI(), calc_Z0_from_R_Z()
-        const double tmp = SQR(w_equiv_2 * M_PI);
-        const double z = tmp * R / (SQR(lambda * R) + tmp);
-        const double z0_equiv = sqrt(z * (R - z));
-
-        const double z0_hyper = z0_equiv;
-        const double w0_hyper = sqrt(z0_hyper * MI * lambda / M_PI);
-        const double Vs_hyper = w0_hyper / z0_hyper;
-
-        BeamResult beam;
-        beam.beamRadius = w_hyper;
-        beam.halfAngle = Vs_hyper;
-        beam.frontRadius = R;
-        return beam;
+            Z_INFO(id << "Q =" << Z::str(q) << "| 1/Q =" << Z::str(1.0 / q))
+        const auto beam = RustOptics::rz_gaussian(RustOptics::pack(q), lambda, MI);
+        return {beam.radius, beam.curvature, beam.halfAngle};
     }
 };
 

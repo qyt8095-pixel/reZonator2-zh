@@ -1,3 +1,4 @@
+#include "RustOptics.h"
 #include "Format.h"
 #include "Math.h"
 
@@ -14,30 +15,17 @@ extern const double LightSpeed = 299792458.0; // m/sec, light speed in vacuum
 
 Matrix operator *(const Matrix &m1, const Matrix &m2)
 {
-    Complex a = m1.A * m2.A + m1.B * m2.C;
-    Complex b = m1.A * m2.B + m1.B * m2.D;
-    Complex c = m1.C * m2.A + m1.D * m2.C;
-    Complex d = m1.C * m2.B + m1.D * m2.D;
-    return Matrix(a, b, c, d);
+    return RustOptics::unpack(RustOptics::rz_mul(RustOptics::pack(m1), RustOptics::pack(m2)));
 }
 
 void Matrix::operator *= (const Matrix &m)
 {
-
-    Complex a = A * m.A + B * m.C;
-    Complex b = A * m.B + B * m.D;
-    Complex c = C * m.A + D * m.C;
-    Complex d = C * m.B + D * m.D;
-    assign(a, b, c, d);
+    *this = *this * m;
 }
 
 void Matrix::operator *= (const Matrix *m)
 {
-    Complex a = A * m->A + B * m->C;
-    Complex b = A * m->B + B * m->D;
-    Complex c = C * m->A + D * m->C;
-    Complex d = C * m->B + D * m->D;
-    assign(a, b, c, d);
+    *this *= *m;
 }
 
 QString Matrix::str() const
@@ -51,12 +39,12 @@ QString Matrix::str() const
 
 Complex Matrix::multComplexBeam(const Complex& c) const
 {
-    return (c * A + B) / (c * C + D);
+    return RustOptics::unpack(RustOptics::rz_propagate(RustOptics::pack(*this), RustOptics::pack(c)));
 }
 
 Complex Matrix::det() const
 {
-    return A * D - B * C;
+    return RustOptics::unpack(RustOptics::rz_det(RustOptics::pack(*this)));
 }
 
 bool Matrix::isReal() const
@@ -73,8 +61,9 @@ RayVector::RayVector(const RayVector& in, const Matrix& m)
     // We don't use complex matrices with ray-vector pumps
     // See PumpCalculator.cpp PumpCalculatorImpl::calcVector()
     // See also CausticFunction::calculate()
-    Y = in.Y * m.A.real() + in.V * m.B.real();
-    V = in.Y * m.C.real() + in.V * m.D.real();
+    const auto ray = RustOptics::rz_ray(RustOptics::pack(m), in.Y, in.V);
+    Y = ray.height;
+    V = ray.slope;
 }
 
 QString RayVector::str() const

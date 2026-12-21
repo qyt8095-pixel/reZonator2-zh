@@ -349,6 +349,24 @@ if(UNIX AND NOT APPLE)
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
 endif()
 
+# Keep Cargo outputs separate from the CLI and from other CMake builds.
+find_program(CARGO_EXECUTABLE cargo)
+if(NOT CARGO_EXECUTABLE)
+    message(FATAL_ERROR "Install Rust with Cargo to build the optics library")
+endif()
+set(RUST_TARGET "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+set(OPTICS_LIB "${RUST_TARGET}/release/${CMAKE_STATIC_LIBRARY_PREFIX}rezonator${CMAKE_STATIC_LIBRARY_SUFFIX}")
+add_custom_target(rust_optics
+    COMMAND "${CARGO_EXECUTABLE}" build --locked --release --lib --target-dir "${RUST_TARGET}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+    BYPRODUCTS "${OPTICS_LIB}"
+    VERBATIM)
+add_dependencies(${PROJECT_NAME} rust_optics)
+target_link_libraries(${PROJECT_NAME} PRIVATE "${OPTICS_LIB}" ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 userenv bcrypt ntdll advapi32 dbghelp)
+endif()
+
 if(QT_VERSION_MAJOR EQUAL 6)
     qt_finalize_executable(${PROJECT_NAME})
 endif()

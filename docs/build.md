@@ -2,6 +2,16 @@
 
 ## 准备构建环境
 
+### Rust 和 Cargo
+
+用 [rustup](https://rustup.rs/) 安装稳定版工具链，确认运行 CMake 的终端或 IDE 可以找到 `cargo`。Windows 的 MSVC x64 构建使用 `stable-x86_64-pc-windows-msvc`。首次构建需要下载 `rust/Cargo.lock` 锁定的依赖，离线构建前可先执行以下命令。
+
+```sh
+cargo fetch --manifest-path rust/Cargo.toml --locked
+```
+
+CMake 会在构建目录的 `cargo/release` 下生成 Rust 静态库并链接到桌面程序。只需使用命令行计算时，可直接按 [Rust 使用说明](../rust/README.md) 构建，无需安装 Qt、Python 或 Lua。
+
 ### Qt
 
 必须安装 [Qt 开源版](https://www.qt.io/download-open-source)。目前所有平台的目标 Qt 版本均为 5.15.2。Windows 请选择 "MSVC 2019 64-bit" 版本。QtCreator 是本项目默认使用的 IDE。

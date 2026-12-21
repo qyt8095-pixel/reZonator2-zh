@@ -1,6 +1,16 @@
 # reZonator
 
-> 本仓库是 [orion-project/rezonator2](https://github.com/orion-project/rezonator2) 的中文汉化副本：界面、提示、文档已翻译为中文，代码结构、文件名和功能保持不变。原项目的所有权利归原作者所有。
+> 本仓库是 [orion-project/rezonator2](https://github.com/orion-project/rezonator2) 的中文汉化副本：界面、提示、文档已翻译为中文，本分支将部分光学计算迁移到 Rust，保留 Qt 中文界面。原项目的所有权利归原作者所有。
+
+## Rust 光学计算
+
+安装 [Rust 稳定版](https://rustup.rs/) 后，在仓库根目录运行以下命令即可分析一个对称谐振腔。命令行工具只依赖 Cargo 和 Rust 库。
+
+```sh
+cargo run --locked --release --manifest-path rust/Cargo.toml -- bin/examples/spherical_symm.rez
+```
+
+桌面版通过 CMake 链接同一套 Rust 计算库。参见 [Rust 接口和光路文件支持范围](rust/README.md) 与 [桌面版构建说明](docs/build.md)。
 
 ## 关于
 

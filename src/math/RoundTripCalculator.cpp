@@ -1,3 +1,4 @@
+#include "../core/RustOptics.h"
 #include "RoundTripCalculator.h"
 
 #include "../core/Schema.h"
@@ -32,12 +33,19 @@ void RoundTripCalculator::calcRoundTrip(bool splitRange)
         return;
     }
 
-    switch (_schema->tripType())
-    {
-    case TripType::SW: calcRoundTripSW(elems); break;
-    case TripType::RR: calcRoundTripRR(elems); break;
-    case TripType::SP: calcRoundTripSP(elems); break;
+    const int ref = elems.indexOf(_reference);
+    const auto type = _schema->tripType();
+    const auto mode = type == TripType::SW ? RustOptics::Standing :
+                      type == TripType::RR ? RustOptics::Ring : RustOptics::SinglePass;
+    for (int i = 0; ; ++i) {
+        const auto step = RustOptics::rz_step(mode, elems.size(), ref, i);
+        if (step.index < 0) break;
+        _roundTrip.push_back({elems.at(step.index), step.reverse});
     }
+    if (type == TripType::SP)
+        collectMatricesSP();
+    else
+        collectMatrices();
 }
 
 void RoundTripCalculator::reset()
@@ -49,64 +57,6 @@ void RoundTripCalculator::reset()
     _matrsS.clear();
     _mt.unity();
     _ms.unity();
-}
-
-void RoundTripCalculator::calcRoundTripSW(const QList<Element*>& elems)
-{
-    const int ref = elems.indexOf(_reference);
-
-    // from the reference element to the first one
-    int i = ref;
-    while (i > 0)
-        _roundTrip.push_back(elems.at(i--));
-
-    // from the first element to the last one
-    int c = elems.size();
-    // if the last is the reference then skip it because it is already added
-    if (ref == c-1) c--;
-
-    while (i < c) {
-        // end elements of SW-schema should not be treated
-        // as "second-passed" because of they are passed ony once
-        bool secondPass = (i != 0) && (i != elems.size()-1);
-
-        _roundTrip.push_back({ elems.at(i++), secondPass });
-    }
-
-    // from the last element to the reference one
-    i -= 2;
-    while (i > ref)
-        _roundTrip.push_back(elems.at(i--));
-
-    collectMatrices();
-}
-
-void RoundTripCalculator::calcRoundTripRR(const QList<Element*>& elems)
-{
-    int ref = elems.indexOf(_reference);
-
-    // from the reference element to the first one
-    int i = ref;
-    while (i >= 0)
-        _roundTrip.push_back(elems.at(i--));
-
-    // from the last element to the reference one
-    i = elems.size()-1;
-    while (i > ref)
-        _roundTrip.push_back(elems.at(i--));
-
-    collectMatrices();
-}
-
-void RoundTripCalculator::calcRoundTripSP(const QList<Element*>& elems)
-{
-    int i = elems.indexOf(_reference);
-
-    // from the reference element to the first one
-    while (i >= 0)
-        _roundTrip.push_back(elems.at(i--));
-
-    collectMatricesSP();
 }
 
 void RoundTripCalculator::collectMatrices()
@@ -254,8 +204,7 @@ bool RoundTripCalculator::isStable(const Z::Matrix& m) const
     // but we use only the real part for consistency with pure real systems.
     // See also $PROJECT_ROOT/calc/complex_stability.ipynb
 
-    auto half_of_A_plus_D = ((m.A + m.D) * 0.5).real();
-    return (half_of_A_plus_D > -1) && (half_of_A_plus_D < 1);
+    return RustOptics::rz_stable(RustOptics::pack(m));
 }
 
 double RoundTripCalculator::calcStability(const Z::Matrix& m, Z::Enums::StabilityCalcMode mode) const
@@ -265,17 +214,8 @@ double RoundTripCalculator::calcStability(const Z::Matrix& m, Z::Enums::Stabilit
 
 Z::Complex RoundTripCalculator::calcStabilityCplx(const Z::Matrix &m, Z::Enums::StabilityCalcMode mode) const
 {
-    auto half_of_A_plus_D = (m.A + m.D) * 0.5;
-    switch (mode)
-    {
-    case Z::Enums::StabilityCalcMode::Normal:
-        return half_of_A_plus_D;
-
-    case Z::Enums::StabilityCalcMode::Squared:
-        return Z::Complex(1, 0) - half_of_A_plus_D * half_of_A_plus_D;
-    }
-    qWarning() << "Unsupported stability calculation mode" << mode;
-    return Z::Complex(0, 0);
+    const bool squared = mode == Z::Enums::StabilityCalcMode::Squared;
+    return RustOptics::unpack(RustOptics::rz_stability(RustOptics::pack(m), squared));
 }
 
 QList<Element*> RoundTripCalculator::roundTrip() const
