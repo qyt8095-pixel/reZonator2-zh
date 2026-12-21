@@ -33,6 +33,7 @@ pub(super) fn element(
     };
     let interface = |a: f64, b: f64, r: f64| Matrix::real(1., 0., (a - b) / r / b, a / b);
     Ok(match kind {
+        "ElemFormula" => super::formula::matrix(e, t)?,
         "ElemPoint" | "ElemFlatMirror" => Matrix::space(0.),
         "ElemMediumRange" | "ElemEmptyRange" => Matrix::space(p("L")?),
         "ElemCurveMirror" => power(-2. / p("R")?)?,

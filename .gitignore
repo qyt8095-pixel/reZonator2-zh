@@ -48,3 +48,4 @@ CMakePresets.json
 CMakeUserPresets.json
 vcpkg_installed
 /rust/target/
+/target/

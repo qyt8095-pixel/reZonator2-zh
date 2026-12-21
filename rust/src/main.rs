@@ -1,11 +1,21 @@
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "console")]
+#[cfg(feature = "desktop")]
+mod desktop;
 use rezonator::schema::analyze_at;
 use std::{env, fs, process::ExitCode};
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     const USAGE: &str = "用法: rezonator <光路.rez> [参考元件序号，从 1 开始，只计启用元件]";
-    let path = args.next().ok_or(USAGE)?;
+    let path = args.next();
+    #[cfg(feature = "desktop")]
+    if path.is_none() || path.as_deref() == Some(std::ffi::OsStr::new("--gui")) {
+        return desktop::run(args.next().map(Into::into));
+    }
+    let path = path.ok_or(USAGE)?;
     if path == "--help" || path == "-h" {
         println!("{USAGE}");
+        #[cfg(feature = "desktop")]
+        println!("桌面模式: rezonator --gui [光路.rez]");
         return Ok(());
     }
     let reference = args

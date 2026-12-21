@@ -106,12 +106,8 @@ fn bundled_examples() {
             continue;
         }
         let result = analyze(&std::fs::read_to_string(&path).unwrap());
-        if path.ends_with("lens_vs_formula.rez") {
-            assert!(result.unwrap_err().contains("ElemFormula"));
-        } else {
-            for plane in result.unwrap_or_else(|e| panic!("{}: {e}", path.display())) {
-                assert!(plane.matrix.det().is_finite());
-            }
+        for plane in result.unwrap_or_else(|e| panic!("{}: {e}", path.display())) {
+            assert!(plane.matrix.det().is_finite());
         }
     }
 }

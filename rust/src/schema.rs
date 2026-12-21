@@ -1,5 +1,6 @@
-//! Read .rez snapshots. Never evaluate user scripts or parameter expressions.
+//! Read .rez snapshots. No Python or Lua runtime is invoked.
 mod elements;
+mod formula;
 mod pump;
 use crate::{trip::Trip, Beam, Matrix};
 use elements::element;
@@ -16,7 +17,7 @@ pub struct Analysis {
     pub resonator: bool,
 }
 
-fn value(param: &Value, key: &str) -> Result<f64> {
+pub(crate) fn value(param: &Value, key: &str) -> Result<f64> {
     if let Some(err) = param["error"].as_str().filter(|s| !s.is_empty()) {
         return Err(err.into());
     }
@@ -143,8 +144,32 @@ pub fn analyze(input: &str) -> Result<[Analysis; 2]> {
 
 /// Return tangential and sagittal results at a zero-based active element.
 pub fn analyze_at(input: &str, reference: Option<usize>) -> Result<[Analysis; 2]> {
+    let doc = parse(input)?;
+    calculate(&doc, reference)
+}
+
+pub fn parse(input: &str) -> Result<Value> {
     let mut doc: Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))
         .map_err(|err| err.to_string())?;
+    let elems = doc["elements"].as_array().ok_or("缺少元件列表")?;
+    if elems.is_empty()
+        || elems
+            .iter()
+            .any(|e| !e["type"].is_string() || !e["params"].is_object())
+    {
+        return Err("光路缺少有效的元件数据".into());
+    }
+    if !doc["builtin_params"]["lambda"].is_object()
+        || !matches!(doc["trip_type"].as_str(), Some("RR" | "SP" | "SW"))
+    {
+        return Err("缺少波长或无效的光路类型".into());
+    }
+    if doc["pumps"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|p| !p.is_object()))
+    {
+        return Err("泵浦数据无效".into());
+    }
     // Match SchemaReaderJson: 2.0 used the opposite surface sign, and zero
     // instead of infinity for a planar face.
     if doc["schema_version"] == "2.0" {
@@ -166,6 +191,18 @@ pub fn analyze_at(input: &str, reference: Option<usize>) -> Result<[Analysis; 2]
             }
         }
     }
+    if doc["schema_version"] == "2.0" {
+        doc["schema_version"] = "2.1".into()
+    }
+    resolve(&mut doc)?;
+    Ok(doc)
+}
+
+pub fn resolve(doc: &mut Value) -> Result<()> {
+    formula::resolve(doc)
+}
+
+pub fn calculate(doc: &Value, reference: Option<usize>) -> Result<[Analysis; 2]> {
     let lambda = value(&doc["builtin_params"]["lambda"], "value")?;
     if !lambda.is_finite() || lambda <= 0. {
         return Err("波长必须为正".into());
@@ -194,6 +231,6 @@ pub fn analyze_at(input: &str, reference: Option<usize>) -> Result<[Analysis; 2]
     if reference >= elems.len() {
         return Err("参考元件超出范围".into());
     }
-    let calc = |t| plane(&doc, &elems, trip, reference, lambda, t);
+    let calc = |t| plane(doc, &elems, trip, reference, lambda, t);
     Ok([calc(true)?, calc(false)?])
 }

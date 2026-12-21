@@ -1,1 +1,0 @@
-start rezonator.exe test
